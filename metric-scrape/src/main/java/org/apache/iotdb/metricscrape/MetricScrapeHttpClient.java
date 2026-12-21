@@ -27,21 +27,42 @@ import java.nio.charset.StandardCharsets;
 
 public class MetricScrapeHttpClient {
 
-  public String get(String url, int timeoutMs) throws IOException {
-    HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
-    connection.setRequestMethod("GET");
-    connection.setConnectTimeout(timeoutMs);
-    connection.setReadTimeout(timeoutMs);
-    connection.setRequestProperty(
-        "Accept", "text/plain; version=0.0.4, application/openmetrics-text, */*");
-    connection.setRequestProperty("User-Agent", "Apache-IoTDB-MetricScrape/1.0");
+  @FunctionalInterface
+  interface ConnectionFactory {
+    HttpURLConnection open(URL url) throws IOException;
+  }
 
-    int statusCode = connection.getResponseCode();
-    if (statusCode < 200 || statusCode >= 300) {
-      throw new IOException("Metric scrape target " + url + " returns HTTP " + statusCode);
-    }
-    try (InputStream inputStream = connection.getInputStream()) {
-      return readToString(inputStream);
+  private final ConnectionFactory connectionFactory;
+
+  public MetricScrapeHttpClient() {
+    this(url -> (HttpURLConnection) url.openConnection());
+  }
+
+  MetricScrapeHttpClient(ConnectionFactory connectionFactory) {
+    this.connectionFactory = connectionFactory;
+  }
+
+  public String get(String url, int timeoutMs) throws IOException {
+    HttpURLConnection connection = connectionFactory.open(new URL(url));
+    try {
+      connection.setRequestMethod("GET");
+      connection.setConnectTimeout(timeoutMs);
+      connection.setReadTimeout(timeoutMs);
+      connection.setRequestProperty(
+          "Accept", "text/plain; version=0.0.4, application/openmetrics-text, */*");
+      connection.setRequestProperty("User-Agent", "Apache-IoTDB-MetricScrape/1.0");
+
+      int statusCode = connection.getResponseCode();
+      if (statusCode < 200 || statusCode >= 300) {
+        InputStream errorStream = connection.getErrorStream();
+        if (errorStream != null) {
+          errorStream.close();
+        }
+        throw new IOException("Metric scrape target " + url + " returns HTTP " + statusCode);
+      }
+      try (InputStream inputStream = connection.getInputStream()) {
+        return readToString(inputStream);
+      }
     } finally {
       connection.disconnect();
     }

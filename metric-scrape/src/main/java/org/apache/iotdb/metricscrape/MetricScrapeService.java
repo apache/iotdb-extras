@@ -33,16 +33,43 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class MetricScrapeService {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(MetricScrapeService.class);
+  private static final long SHUTDOWN_TIMEOUT_SECONDS = 30;
 
   private final MetricScrapeConfig config;
-  private final MetricScrapeHttpClient httpClient = new MetricScrapeHttpClient();
-  private final PrometheusTextParser parser = new PrometheusTextParser();
-  private final MetricScrapePlanner planner = new MetricScrapePlanner();
-  private MetricTableWriter writer;
+  private final MetricScrapeHttpClient httpClient;
+  private final PrometheusTextParser parser;
+  private final MetricScrapePlanner planner;
+  private volatile MetricTableWriter writer;
   private ScheduledExecutorService executorService;
 
   public MetricScrapeService(MetricScrapeConfig config) {
+    this(
+        config,
+        new MetricScrapeHttpClient(),
+        new PrometheusTextParser(),
+        new MetricScrapePlanner(),
+        null);
+  }
+
+  MetricScrapeService(
+      MetricScrapeConfig config,
+      MetricScrapeHttpClient httpClient,
+      PrometheusTextParser parser,
+      MetricScrapePlanner planner) {
+    this(config, httpClient, parser, planner, null);
+  }
+
+  MetricScrapeService(
+      MetricScrapeConfig config,
+      MetricScrapeHttpClient httpClient,
+      PrometheusTextParser parser,
+      MetricScrapePlanner planner,
+      MetricTableWriter writer) {
     this.config = config;
+    this.httpClient = httpClient;
+    this.parser = parser;
+    this.planner = planner;
+    this.writer = writer;
   }
 
   public synchronized void start() throws Exception {
@@ -50,7 +77,9 @@ public class MetricScrapeService {
     if (targets.isEmpty()) {
       throw new IllegalArgumentException("No metric scrape target configured");
     }
-    writer = new MetricTableWriter(config.getGlobal());
+    if (writer == null) {
+      writer = new MetricTableWriter(config.getGlobal());
+    }
     writer.initializeDatabase();
     AtomicInteger threadIndex = new AtomicInteger();
     executorService =
@@ -76,7 +105,22 @@ public class MetricScrapeService {
 
   public synchronized void stop() {
     if (executorService != null) {
-      executorService.shutdownNow();
+      executorService.shutdown();
+      try {
+        if (!executorService.awaitTermination(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+          LOGGER.warn(
+              "Metric scrape tasks did not finish within {} seconds; forcing shutdown.",
+              SHUTDOWN_TIMEOUT_SECONDS);
+          executorService.shutdownNow();
+          if (!executorService.awaitTermination(1, TimeUnit.SECONDS)) {
+            LOGGER.warn("Metric scrape tasks did not terminate after forced shutdown.");
+          }
+        }
+      } catch (InterruptedException e) {
+        executorService.shutdownNow();
+        Thread.currentThread().interrupt();
+        LOGGER.warn("Interrupted while stopping metric scrape tasks.", e);
+      }
       executorService = null;
     }
     if (writer != null) {
@@ -90,7 +134,13 @@ public class MetricScrapeService {
       String text =
           httpClient.get(target.getUrl(), Math.toIntExact(target.getTimeout().toMillis()));
       List<PrometheusSample> samples = parser.parse(text, System.currentTimeMillis());
-      writer.write(enrichSamples(samples, target));
+      MetricTableWriter currentWriter = writer;
+      if (currentWriter == null) {
+        LOGGER.warn(
+            "Metric scrape service is stopping; dropping samples from {}.", target.getUrl());
+        return;
+      }
+      currentWriter.write(enrichSamples(samples, target));
       LOGGER.debug("Scraped {} samples from {}.", samples.size(), target.getUrl());
     } catch (IOException | RuntimeException e) {
       LOGGER.warn("Failed to scrape metric target {}.", target.getUrl(), e);

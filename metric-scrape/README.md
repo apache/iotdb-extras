@@ -121,6 +121,36 @@ Metric names and label names are normalized before being used as table or column
 characters other than letters, digits, and `_` are replaced by `_`, and identifiers starting with
 a digit get a leading `_`.
 
+If different Prometheus metric family names, label names, or sample metric names normalize to the
+same IoTDB table or column identifier, the whole sample batch is rejected with an error instead of
+silently merging those series.
+
+## Retention
+
+Metric Scrape creates the configured database with `CREATE DATABASE IF NOT EXISTS` and relies on
+IoTDB automatic schema creation for tables. It does not change the TTL of an existing database.
+To bound storage, create the database with a TTL before starting the service; tables created later
+inherit the database TTL:
+
+```sql
+CREATE DATABASE IF NOT EXISTS metrics WITH (TTL=604800000);
+```
+
+Use `SHOW DATABASES` and `SHOW CREATE TABLE` to verify the applied TTL. Label values become TAG
+values, so keep label cardinality (for example, container IDs or names) bounded at the scrape
+source.
+
+## Scrape semantics and failure handling
+
+- `scrape_interval` uses fixed-delay scheduling: the next scrape starts after the configured
+  interval once the previous scrape and write cycle has finished. The effective period is the
+  interval plus the scrape/write duration.
+- A failed scrape or write is logged as WARN. Samples from that cycle are not retried or buffered,
+  and the next scheduled cycle scrapes fresh data. Use an external durable collector if historical
+  continuity during outages is required.
+- On shutdown, the service stops scheduling new cycles and waits for in-flight scrape/write tasks
+  up to a bounded timeout before closing the IoTDB session.
+
 ## Docker And Kubernetes
 
 The module includes a `Dockerfile` and example Kubernetes manifests under `k8s/`.

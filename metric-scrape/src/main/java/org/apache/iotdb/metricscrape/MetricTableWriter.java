@@ -32,6 +32,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,16 +44,23 @@ public class MetricTableWriter {
 
   private final GlobalConfig config;
   private final ITableSession session;
+  private final Map<String, String> tableOriginals = new HashMap<>();
+  private final Map<String, Map<String, String>> columnOriginalsByTable = new HashMap<>();
 
   public MetricTableWriter(GlobalConfig config) throws IoTDBConnectionException {
-    this.config = config;
-    this.session =
+    this(
+        config,
         new TableSessionBuilder()
             .nodeUrls(config.getNodeUrls())
             .username(config.getUsername())
             .password(config.getPassword())
             .database(config.getDatabaseName())
-            .build();
+            .build());
+  }
+
+  MetricTableWriter(GlobalConfig config, ITableSession session) {
+    this.config = config;
+    this.session = session;
   }
 
   public synchronized void initializeDatabase()
@@ -67,9 +75,13 @@ public class MetricTableWriter {
     if (samples.isEmpty()) {
       return;
     }
+    // Validate identifier mappings before inserting any tablet so an invalid batch cannot be
+    // partially written.
+    List<TabletKey> keys = validateSamples(samples);
     Map<TabletKey, TabletBuilder> builders = new LinkedHashMap<>();
-    for (PrometheusSample sample : samples) {
-      TabletKey key = TabletKey.from(sample);
+    for (int i = 0; i < samples.size(); i++) {
+      PrometheusSample sample = samples.get(i);
+      TabletKey key = keys.get(i);
       TabletBuilder builder =
           builders.computeIfAbsent(
               key, ignored -> new TabletBuilder(key, config.getWriteBatchSize()));
@@ -94,6 +106,79 @@ public class MetricTableWriter {
     }
   }
 
+  private List<TabletKey> validateSamples(List<PrometheusSample> samples) {
+    List<TabletKey> keys = new ArrayList<>(samples.size());
+    for (PrometheusSample sample : samples) {
+      String originalFamily = sample.getMetricFamilyName();
+      String table = IdentifierUtils.sanitize(originalFamily);
+      registerTable(table, originalFamily);
+
+      Map<String, String> columnOriginals =
+          columnOriginalsByTable.computeIfAbsent(table, ignored -> new HashMap<>());
+      Map<String, String> sanitizedToOriginalLabel = sanitizeLabels(sample);
+      for (Map.Entry<String, String> entry : sanitizedToOriginalLabel.entrySet()) {
+        registerColumn(columnOriginals, entry.getKey(), "label '" + entry.getValue() + "'", table);
+      }
+
+      String originalMetric = sample.getMetricName();
+      String field = IdentifierUtils.sanitize(originalMetric);
+      registerColumn(columnOriginals, field, "metric name '" + originalMetric + "'", table);
+      keys.add(new TabletKey(table, field, sanitizedToOriginalLabel));
+    }
+    return keys;
+  }
+
+  private void registerTable(String sanitizedTable, String originalFamily) {
+    String previous = tableOriginals.putIfAbsent(sanitizedTable, originalFamily);
+    if (previous != null && !previous.equals(originalFamily)) {
+      throw new IllegalArgumentException(
+          "Prometheus metric family '"
+              + previous
+              + "' and '"
+              + originalFamily
+              + "' map to the same IoTDB table '"
+              + sanitizedTable
+              + "'");
+    }
+  }
+
+  private static void registerColumn(
+      Map<String, String> columnOriginals, String sanitizedColumn, String origin, String table) {
+    String previous = columnOriginals.putIfAbsent(sanitizedColumn, origin);
+    if (previous != null && !previous.equals(origin)) {
+      throw new IllegalArgumentException(
+          "Prometheus "
+              + previous
+              + " and "
+              + origin
+              + " map to the same IoTDB column '"
+              + sanitizedColumn
+              + "' in table '"
+              + table
+              + "'");
+    }
+  }
+
+  private static Map<String, String> sanitizeLabels(PrometheusSample sample) {
+    List<String> originalLabels = new ArrayList<>(sample.getLabels().keySet());
+    Collections.sort(originalLabels);
+    Map<String, String> result = new LinkedHashMap<>();
+    for (String originalLabel : originalLabels) {
+      String sanitizedLabel = IdentifierUtils.sanitize(originalLabel);
+      String previous = result.put(sanitizedLabel, originalLabel);
+      if (previous != null && !previous.equals(originalLabel)) {
+        throw new IllegalArgumentException(
+            "Prometheus labels "
+                + previous
+                + " and "
+                + originalLabel
+                + " map to the same IoTDB column "
+                + sanitizedLabel);
+      }
+    }
+    return result;
+  }
+
   private void flush(TabletBuilder builder)
       throws IoTDBConnectionException, StatementExecutionException {
     session.insert(builder.tablet);
@@ -105,44 +190,11 @@ public class MetricTableWriter {
     private final List<String> labelKeys;
     private final Map<String, String> sanitizedToOriginalLabel;
 
-    private static TabletKey from(PrometheusSample sample) {
-      Map<String, String> sanitizedToOriginalLabel = sanitizeLabels(sample);
-      List<String> labelKeys = new ArrayList<>(sanitizedToOriginalLabel.keySet());
-      return new TabletKey(
-          IdentifierUtils.sanitize(sample.getMetricFamilyName()),
-          IdentifierUtils.sanitize(sample.getMetricName()),
-          labelKeys,
-          sanitizedToOriginalLabel);
-    }
-
-    private static Map<String, String> sanitizeLabels(PrometheusSample sample) {
-      List<String> originalLabels = new ArrayList<>(sample.getLabels().keySet());
-      Collections.sort(originalLabels);
-      Map<String, String> result = new LinkedHashMap<>();
-      for (String originalLabel : originalLabels) {
-        String sanitizedLabel = IdentifierUtils.sanitize(originalLabel);
-        String previous = result.put(sanitizedLabel, originalLabel);
-        if (previous != null && !previous.equals(originalLabel)) {
-          throw new IllegalArgumentException(
-              "Prometheus labels "
-                  + previous
-                  + " and "
-                  + originalLabel
-                  + " map to the same IoTDB column "
-                  + sanitizedLabel);
-        }
-      }
-      return result;
-    }
-
-    private TabletKey(
-        String table,
-        String field,
-        List<String> labelKeys,
-        Map<String, String> sanitizedToOriginalLabel) {
+    private TabletKey(String table, String field, Map<String, String> sanitizedToOriginalLabel) {
       this.table = table;
       this.field = field;
-      this.labelKeys = Collections.unmodifiableList(new ArrayList<>(labelKeys));
+      this.labelKeys =
+          Collections.unmodifiableList(new ArrayList<>(sanitizedToOriginalLabel.keySet()));
       this.sanitizedToOriginalLabel =
           Collections.unmodifiableMap(new LinkedHashMap<>(sanitizedToOriginalLabel));
     }
@@ -158,12 +210,13 @@ public class MetricTableWriter {
       TabletKey tabletKey = (TabletKey) o;
       return Objects.equals(table, tabletKey.table)
           && Objects.equals(field, tabletKey.field)
-          && Objects.equals(labelKeys, tabletKey.labelKeys);
+          && Objects.equals(labelKeys, tabletKey.labelKeys)
+          && Objects.equals(sanitizedToOriginalLabel, tabletKey.sanitizedToOriginalLabel);
     }
 
     @Override
     public int hashCode() {
-      return Objects.hash(table, field, labelKeys);
+      return Objects.hash(table, field, labelKeys, sanitizedToOriginalLabel);
     }
   }
 
