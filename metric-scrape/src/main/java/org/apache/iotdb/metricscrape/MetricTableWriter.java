@@ -107,14 +107,19 @@ public class MetricTableWriter {
   }
 
   private List<TabletKey> validateSamples(List<PrometheusSample> samples) {
+    Map<String, String> pendingTableOriginals = new HashMap<>(tableOriginals);
+    Map<String, Map<String, String>> pendingColumnOriginalsByTable = new HashMap<>();
+    for (Map.Entry<String, Map<String, String>> entry : columnOriginalsByTable.entrySet()) {
+      pendingColumnOriginalsByTable.put(entry.getKey(), new HashMap<>(entry.getValue()));
+    }
     List<TabletKey> keys = new ArrayList<>(samples.size());
     for (PrometheusSample sample : samples) {
       String originalFamily = sample.getMetricFamilyName();
       String table = IdentifierUtils.sanitize(originalFamily);
-      registerTable(table, originalFamily);
+      registerTable(pendingTableOriginals, table, originalFamily);
 
       Map<String, String> columnOriginals =
-          columnOriginalsByTable.computeIfAbsent(table, ignored -> new HashMap<>());
+          pendingColumnOriginalsByTable.computeIfAbsent(table, ignored -> new HashMap<>());
       Map<String, String> sanitizedToOriginalLabel = sanitizeLabels(sample);
       for (Map.Entry<String, String> entry : sanitizedToOriginalLabel.entrySet()) {
         registerColumn(columnOriginals, entry.getKey(), "label '" + entry.getValue() + "'", table);
@@ -125,10 +130,16 @@ public class MetricTableWriter {
       registerColumn(columnOriginals, field, "metric name '" + originalMetric + "'", table);
       keys.add(new TabletKey(table, field, sanitizedToOriginalLabel));
     }
+    // Commit the identifier mappings only after the whole batch has been validated.
+    tableOriginals.clear();
+    tableOriginals.putAll(pendingTableOriginals);
+    columnOriginalsByTable.clear();
+    columnOriginalsByTable.putAll(pendingColumnOriginalsByTable);
     return keys;
   }
 
-  private void registerTable(String sanitizedTable, String originalFamily) {
+  private static void registerTable(
+      Map<String, String> tableOriginals, String sanitizedTable, String originalFamily) {
     String previous = tableOriginals.putIfAbsent(sanitizedTable, originalFamily);
     if (previous != null && !previous.equals(originalFamily)) {
       throw new IllegalArgumentException(

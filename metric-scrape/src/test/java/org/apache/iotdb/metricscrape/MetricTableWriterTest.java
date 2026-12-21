@@ -182,6 +182,48 @@ public class MetricTableWriterTest {
     assertTrue(session.tablets.isEmpty());
   }
 
+  @Test
+  public void recoversAfterRejectedLabelFieldCollisionBatch() throws Exception {
+    FakeTableSession session = new FakeTableSession();
+    MetricTableWriter writer = new MetricTableWriter(config(100), session);
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            writer.write(
+                List.of(sample("metric", "metric", Map.of("metric", "value"), 1.0, 1000))));
+    assertTrue(session.tablets.isEmpty());
+
+    writer.write(List.of(sample("metric", "metric", Map.of(), 2.0, 2000)));
+
+    assertEquals(1, session.tablets.size());
+    Tablet tablet = session.tablets.get(0);
+    assertEquals("metric", tablet.getTableName());
+    assertEquals(List.of("metric"), columnNames(tablet));
+    assertEquals(1, tablet.getRowSize());
+    assertEquals(2.0, (Double) tablet.getValue(0, 0), 0.0);
+  }
+
+  @Test
+  public void recoversAfterRejectedTableCollisionBatch() throws Exception {
+    FakeTableSession session = new FakeTableSession();
+    MetricTableWriter writer = new MetricTableWriter(config(100), session);
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            writer.write(
+                List.of(
+                    sample("foo:bar", "foo:bar", Map.of(), 1.0, 1000),
+                    sample("foo_bar", "foo_bar", Map.of(), 2.0, 1000))));
+    assertTrue(session.tablets.isEmpty());
+
+    writer.write(List.of(sample("foo_bar", "foo_bar", Map.of(), 3.0, 3000)));
+
+    assertEquals(1, session.tablets.size());
+    assertEquals("foo_bar", session.tablets.get(0).getTableName());
+  }
+
   private static GlobalConfig config(int batchSize) {
     return new GlobalConfig(
         Duration.ofSeconds(15),

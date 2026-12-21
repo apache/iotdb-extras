@@ -163,11 +163,71 @@ public class MetricScrapeServiceTest {
     }
   }
 
+  @Test(timeout = 15000)
+  public void stopForcesShutdownWhenInFlightTaskExceedsTimeout() throws Exception {
+    FakeTableSession session = new FakeTableSession();
+    CountDownLatch getStarted = new CountDownLatch(1);
+    CountDownLatch releaseGet = new CountDownLatch(1);
+    CountDownLatch getFinished = new CountDownLatch(1);
+    CountDownLatch interruptLatch = new CountDownLatch(1);
+    MetricScrapeHttpClient client =
+        new MetricScrapeHttpClient() {
+          @Override
+          public String get(String url, int timeoutMs) throws IOException {
+            getStarted.countDown();
+            while (true) {
+              try {
+                releaseGet.await();
+                break;
+              } catch (InterruptedException e) {
+                interruptLatch.countDown();
+              }
+            }
+            getFinished.countDown();
+            return "blocked_metric 1 1000\n";
+          }
+        };
+    MetricScrapeService service =
+        createService(config(Duration.ofHours(1), List.of("target-a:9090")), client, session, 0);
+
+    try {
+      service.start();
+      assertTrue(getStarted.await(5, TimeUnit.SECONDS));
+      long startNanos = System.nanoTime();
+      service.stop();
+      long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+      assertTrue("stop should finish via the forced shutdown path", elapsedMillis < 10000);
+      assertTrue(
+          "shutdownNow should interrupt the in-flight task",
+          interruptLatch.await(2, TimeUnit.SECONDS));
+      assertEquals(1, session.closeCount.get());
+      releaseGet.countDown();
+      assertTrue(getFinished.await(5, TimeUnit.SECONDS));
+    } finally {
+      releaseGet.countDown();
+      service.stop();
+    }
+  }
+
   private static MetricScrapeService createService(
       MetricScrapeConfig config, MetricScrapeHttpClient client, FakeTableSession session) {
+    return createService(config, client, session, 30);
+  }
+
+  private static MetricScrapeService createService(
+      MetricScrapeConfig config,
+      MetricScrapeHttpClient client,
+      FakeTableSession session,
+      long shutdownTimeoutSeconds) {
     MetricTableWriter writer = new MetricTableWriter(config.getGlobal(), session);
     return new MetricScrapeService(
-        config, client, new PrometheusTextParser(), new MetricScrapePlanner(), writer);
+        config,
+        client,
+        new PrometheusTextParser(),
+        new MetricScrapePlanner(),
+        writer,
+        shutdownTimeoutSeconds);
   }
 
   private static MetricScrapeConfig config(Duration interval, List<String> targets) {

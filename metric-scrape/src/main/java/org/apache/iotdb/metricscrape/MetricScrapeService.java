@@ -33,12 +33,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class MetricScrapeService {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(MetricScrapeService.class);
-  private static final long SHUTDOWN_TIMEOUT_SECONDS = 30;
+  private static final long DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 30;
 
   private final MetricScrapeConfig config;
   private final MetricScrapeHttpClient httpClient;
   private final PrometheusTextParser parser;
   private final MetricScrapePlanner planner;
+  private final long shutdownTimeoutSeconds;
   private volatile MetricTableWriter writer;
   private ScheduledExecutorService executorService;
 
@@ -48,7 +49,8 @@ public class MetricScrapeService {
         new MetricScrapeHttpClient(),
         new PrometheusTextParser(),
         new MetricScrapePlanner(),
-        null);
+        null,
+        DEFAULT_SHUTDOWN_TIMEOUT_SECONDS);
   }
 
   MetricScrapeService(
@@ -56,7 +58,7 @@ public class MetricScrapeService {
       MetricScrapeHttpClient httpClient,
       PrometheusTextParser parser,
       MetricScrapePlanner planner) {
-    this(config, httpClient, parser, planner, null);
+    this(config, httpClient, parser, planner, null, DEFAULT_SHUTDOWN_TIMEOUT_SECONDS);
   }
 
   MetricScrapeService(
@@ -65,11 +67,22 @@ public class MetricScrapeService {
       PrometheusTextParser parser,
       MetricScrapePlanner planner,
       MetricTableWriter writer) {
+    this(config, httpClient, parser, planner, writer, DEFAULT_SHUTDOWN_TIMEOUT_SECONDS);
+  }
+
+  MetricScrapeService(
+      MetricScrapeConfig config,
+      MetricScrapeHttpClient httpClient,
+      PrometheusTextParser parser,
+      MetricScrapePlanner planner,
+      MetricTableWriter writer,
+      long shutdownTimeoutSeconds) {
     this.config = config;
     this.httpClient = httpClient;
     this.parser = parser;
     this.planner = planner;
     this.writer = writer;
+    this.shutdownTimeoutSeconds = shutdownTimeoutSeconds;
   }
 
   public synchronized void start() throws Exception {
@@ -107,10 +120,10 @@ public class MetricScrapeService {
     if (executorService != null) {
       executorService.shutdown();
       try {
-        if (!executorService.awaitTermination(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+        if (!executorService.awaitTermination(shutdownTimeoutSeconds, TimeUnit.SECONDS)) {
           LOGGER.warn(
               "Metric scrape tasks did not finish within {} seconds; forcing shutdown.",
-              SHUTDOWN_TIMEOUT_SECONDS);
+              shutdownTimeoutSeconds);
           executorService.shutdownNow();
           if (!executorService.awaitTermination(1, TimeUnit.SECONDS)) {
             LOGGER.warn("Metric scrape tasks did not terminate after forced shutdown.");
