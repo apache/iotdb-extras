@@ -151,6 +151,23 @@ source.
 - On shutdown, the service stops scheduling new cycles and waits for in-flight scrape/write tasks
   up to a bounded timeout before closing the IoTDB session.
 
+## Example: cAdvisor
+
+cAdvisor exposes Prometheus metrics on `/metrics` by default. Point a scrape job at cAdvisor and
+use its default metrics path:
+
+```yaml
+scrape_configs:
+  - job_name: 'cadvisor'
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['cadvisor:8080']
+```
+
+cAdvisor exports container labels as Prometheus labels by default. When scraping cAdvisor with
+Metric Scrape, start cAdvisor with `-store_container_labels=false` (or restrict them with
+`-whitelisted_container_labels`) so arbitrary label names do not keep adding IoTDB tag columns.
+
 ## Docker And Kubernetes
 
 The module includes a `Dockerfile` and example Kubernetes manifests under `k8s/`.
